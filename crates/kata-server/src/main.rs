@@ -307,8 +307,8 @@ struct ServeArgs {
     /// Without this flag, `/mcp` returns no CORS headers and browsers
     /// refuse the cross-origin request — which is the safe default since
     /// the MCP endpoint is unauthenticated.
-    #[arg(long = "mcp-cors-origin", env = "KATA_MCP_CORS_ORIGIN")]
-    mcp_cors_origins: Vec<String>,
+    #[arg(long = "mcp-cors-origin", env = "KATA_MCP_CORS_ORIGIN", value_parser = parse_mcp_cors_origin)]
+    mcp_cors_origins: Vec<axum::http::HeaderValue>,
 
     /// Hostname to add to MCP's `Host`-header allowlist
     /// (DNS-rebinding guard). The defaults already cover same-host
@@ -318,6 +318,13 @@ struct ServeArgs {
     /// Bare `host` or `host:port` form, per rmcp's semantics.
     #[arg(long = "mcp-allowed-host", env = "KATA_MCP_ALLOWED_HOST")]
     mcp_allowed_hosts: Vec<String>,
+}
+
+fn parse_mcp_cors_origin(origin: &str) -> Result<axum::http::HeaderValue, String> {
+    if origin == "*" {
+        return Err("wildcard origins are not supported; list explicit origins instead".into());
+    }
+    axum::http::HeaderValue::from_str(origin).map_err(|e| e.to_string())
 }
 
 struct WorkspaceSpec {
@@ -1329,17 +1336,9 @@ async fn serve(
         .route("/", axum::routing::any(mcp_handler))
         .with_state(mcp_state);
     if !args.mcp_cors_origins.is_empty() {
-        let origins = args
-            .mcp_cors_origins
-            .iter()
-            .map(|o| {
-                axum::http::HeaderValue::from_str(o)
-                    .map_err(|e| format!("invalid --mcp-cors-origin {o:?}: {e}"))
-            })
-            .collect::<Result<Vec<_>, String>>()?;
         tracing::info!(origins = ?args.mcp_cors_origins, "enabling CORS on /mcp");
         let cors = tower_http::cors::CorsLayer::new()
-            .allow_origin(tower_http::cors::AllowOrigin::list(origins))
+            .allow_origin(tower_http::cors::AllowOrigin::list(args.mcp_cors_origins.clone()))
             .allow_methods([
                 axum::http::Method::GET,
                 axum::http::Method::POST,
@@ -1663,5 +1662,21 @@ mod tests {
             }),
         ];
         assert!(split_workspace_args(args).is_err());
+    }
+
+    #[test]
+    fn wildcard_cors_origin_is_rejected() {
+        let err = Cli::try_parse_from([
+            "kata",
+            "serve",
+            "--workspace",
+            "/repo",
+            "--author",
+            "me@example.com",
+            "--mcp-cors-origin",
+            "*",
+        ])
+        .unwrap_err();
+        assert!(err.to_string().contains("wildcard origins are not supported"), "{err}");
     }
 }
