@@ -3,11 +3,12 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use kata_core::{Author, RepoManifest, SCHEMA_VERSION};
 use kata_jj::JjLib;
 use kata_server::auth::{AuthConfig, AuthMode, parse_upstream_cidr, validate_bind_safety};
 use kata_server::config::TlsConfig;
+use kata_server::config_file::{self, ConfigFile};
 use kata_server::{
     AppState, ServerConfig, router_with_assets, router_with_embedded_assets,
 };
@@ -19,7 +20,8 @@ use kata_storage::{Storage, archive, compute_repo_id, jj_repo_canonical_path};
 #[command(name = "kata", about = "Code-review tool: server + archive tooling")]
 struct Cli {
     /// Storage directory. `kata.db` lives here; `kata export` and
-    /// `kata import` use sibling directories under it.
+    /// `kata import` use sibling directories under it. Also settable
+    /// as `data` in the config file (see `kata config path`).
     #[arg(long, env = "KATA_DATA", global = true)]
     data: Option<PathBuf>,
 
@@ -69,6 +71,22 @@ enum Command {
         #[command(subcommand)]
         action: TokenAction,
     },
+    /// Open or locate the user config file
+    /// (`$XDG_CONFIG_HOME/kata/config.toml`). Its keys mirror the
+    /// `serve` flags and act as their defaults: a flag or `KATA_*`
+    /// env var still wins.
+    Config {
+        #[command(subcommand)]
+        action: ConfigAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ConfigAction {
+    /// Open the config file in $VISUAL / $EDITOR (falls back to `vi`).
+    Edit,
+    /// Print the path to the config file.
+    Path,
 }
 
 #[derive(Debug, Subcommand)]
@@ -212,21 +230,24 @@ struct ServeArgs {
     /// across restarts — losing it forces a re-issuance and counts
     /// against Let's Encrypt's per-week rate limit, so back it up
     /// like any other server credential.
-    #[arg(long, env = "KATA_TLS_ACME_CACHE", requires = "tls_acme")]
+    #[arg(long, env = "KATA_TLS_ACME_CACHE")]
     tls_acme_cache: Option<PathBuf>,
 
     /// `mailto:` contact passed to the ACME CA when registering the
     /// account. Let's Encrypt uses it for expiry warnings. Strongly
     /// recommended but not required.
-    #[arg(long, env = "KATA_TLS_ACME_CONTACT", requires = "tls_acme")]
+    #[arg(long, env = "KATA_TLS_ACME_CONTACT")]
     tls_acme_contact: Option<String>,
 
     /// Use Let's Encrypt's *staging* endpoint instead of production.
     /// Staging issues untrusted certificates (browsers will refuse
     /// without an override) but has no weekly rate limit, so it's
-    /// the right pick while you're testing the deployment.
-    #[arg(long, env = "KATA_TLS_ACME_STAGING", requires = "tls_acme")]
-    tls_acme_staging: bool,
+    /// the right pick while you're testing the deployment. Pass
+    /// `--tls-acme-staging=false` to override a saved staging setting.
+    #[arg(long, env = "KATA_TLS_ACME_STAGING", num_args = 0..=1,
+          require_equals = true, default_missing_value = "true",
+          value_parser = clap::builder::BoolishValueParser::new())]
+    tls_acme_staging: Option<bool>,
 
     /// OIDC issuer URL. When set with the OIDC client flags below
     /// and `--auth-mode oidc`, Kata speaks the OIDC authorization-
@@ -238,38 +259,33 @@ struct ServeArgs {
     oidc_issuer: Option<String>,
 
     /// OIDC client ID registered with the issuer.
-    #[arg(long, env = "KATA_OIDC_CLIENT_ID", requires = "oidc_issuer")]
+    #[arg(long, env = "KATA_OIDC_CLIENT_ID")]
     oidc_client_id: Option<String>,
 
     /// OIDC client secret. Read from env in production to keep it
     /// out of process listings.
-    #[arg(long, env = "KATA_OIDC_CLIENT_SECRET", requires = "oidc_issuer")]
+    #[arg(long, env = "KATA_OIDC_CLIENT_SECRET", hide_env_values = true)]
     oidc_client_secret: Option<String>,
 
     /// Absolute redirect URI for the callback route. Must match what
     /// the IdP has registered for this client and match the
     /// scheme+host+port the SPA browses to (e.g.
     /// `https://kata.example.com/auth/callback`).
-    #[arg(long, env = "KATA_OIDC_REDIRECT_URI", requires = "oidc_issuer")]
+    #[arg(long, env = "KATA_OIDC_REDIRECT_URI")]
     oidc_redirect_uri: Option<String>,
 
     /// Secret bytes (as a UTF-8 string) used to sign session
     /// cookies. Rotating this invalidates every outstanding
     /// session. Generate via e.g. `openssl rand -base64 32`.
-    #[arg(long, env = "KATA_OIDC_SESSION_SECRET", requires = "oidc_issuer")]
+    #[arg(long, env = "KATA_OIDC_SESSION_SECRET", hide_env_values = true)]
     oidc_session_secret: Option<String>,
 
     /// Session lifetime in seconds. The cookie's `Max-Age` matches
     /// and the embedded `exp` is enforced server-side, so a client
     /// can't extend its own session by lying about Max-Age.
     /// Defaults to 24 hours.
-    #[arg(
-        long,
-        env = "KATA_OIDC_SESSION_SECONDS",
-        default_value = "86400",
-        requires = "oidc_issuer"
-    )]
-    oidc_session_seconds: i64,
+    #[arg(long, env = "KATA_OIDC_SESSION_SECONDS")]
+    oidc_session_seconds: Option<i64>,
 
     /// Override the embedded Svelte bundle with one served from disk
     /// (e.g. `web/dist` during local UI work). Omit to use the bundle
@@ -307,8 +323,8 @@ struct ServeArgs {
     /// Without this flag, `/mcp` returns no CORS headers and browsers
     /// refuse the cross-origin request — which is the safe default since
     /// the MCP endpoint is unauthenticated.
-    #[arg(long = "mcp-cors-origin", env = "KATA_MCP_CORS_ORIGIN")]
-    mcp_cors_origins: Vec<String>,
+    #[arg(long = "mcp-cors-origin", env = "KATA_MCP_CORS_ORIGIN", value_parser = parse_mcp_cors_origin)]
+    mcp_cors_origins: Vec<axum::http::HeaderValue>,
 
     /// Hostname to add to MCP's `Host`-header allowlist
     /// (DNS-rebinding guard). The defaults already cover same-host
@@ -318,6 +334,45 @@ struct ServeArgs {
     /// Bare `host` or `host:port` form, per rmcp's semantics.
     #[arg(long = "mcp-allowed-host", env = "KATA_MCP_ALLOWED_HOST")]
     mcp_allowed_hosts: Vec<String>,
+}
+
+fn parse_mcp_cors_origin(origin: &str) -> Result<axum::http::HeaderValue, String> {
+    if origin == "*" {
+        return Err("wildcard origins are not supported; list explicit origins instead".into());
+    }
+    axum::http::HeaderValue::from_str(origin).map_err(|e| e.to_string())
+}
+
+impl ServeArgs {
+    // Clap doesn't treat defaults as explicit arguments for `requires`.
+    // Check dependencies on the merged settings, regardless of source.
+    fn validate_dependencies(&self) -> Result<(), String> {
+        if self.tls_acme.is_none() {
+            if self.tls_acme_cache.is_some() {
+                return Err("--tls-acme-cache requires --tls-acme".into());
+            }
+            if self.tls_acme_contact.is_some() {
+                return Err("--tls-acme-contact requires --tls-acme".into());
+            }
+            if self.tls_acme_staging.is_some() {
+                return Err("--tls-acme-staging requires --tls-acme".into());
+            }
+        }
+        if self.oidc_issuer.is_none() {
+            for (present, flag) in [
+                (self.oidc_client_id.is_some(), "--oidc-client-id"),
+                (self.oidc_client_secret.is_some(), "--oidc-client-secret"),
+                (self.oidc_redirect_uri.is_some(), "--oidc-redirect-uri"),
+                (self.oidc_session_secret.is_some(), "--oidc-session-secret"),
+                (self.oidc_session_seconds.is_some(), "--oidc-session-seconds"),
+            ] {
+                if present {
+                    return Err(format!("{flag} requires --oidc-issuer"));
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 struct WorkspaceSpec {
@@ -817,13 +872,13 @@ async fn run_demo(
         tls_acme: None,
         tls_acme_cache: None,
         tls_acme_contact: None,
-        tls_acme_staging: false,
+        tls_acme_staging: None,
         oidc_issuer: None,
         oidc_client_id: None,
         oidc_client_secret: None,
         oidc_redirect_uri: None,
         oidc_session_secret: None,
-        oidc_session_seconds: 86400,
+        oidc_session_seconds: None,
     };
     serve(data.clone(), seeded.db_path, serve_args).await
 }
@@ -1048,8 +1103,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .init();
 
-    let cli = Cli::parse();
-    let data = cli.data.ok_or("--data (or KATA_DATA) is required")?;
+    let config_path = config_file::config_path();
+    let cli = parse_cli(config_path.as_deref());
+    if let Command::Config { action } = &cli.command {
+        return run_config(config_path.as_deref(), action);
+    }
+    let data = cli
+        .data
+        .ok_or("--data (or KATA_DATA, or `data` in the config file) is required")?;
     let db_path = data.join("kata.db");
     // Every subcommand wants to open `<data>/kata.db`. Create the
     // parent first so SQLite doesn't fail with "unable to open
@@ -1062,6 +1123,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Command::Serve(args) => serve(data, db_path, args).await,
         Command::Demo(demo_args) => run_demo(data, demo_args).await,
         Command::Token { action } => run_token(db_path, action).await,
+        Command::Config { .. } => unreachable!("handled before --data is resolved"),
         Command::Export { dir } => {
             // Open the existing DB read-only conceptually — we don't
             // touch it, but the SqliteStorage abstraction always opens
@@ -1094,11 +1156,101 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
+/// Parse the command line with the config file's values installed as
+/// clap defaults (CLI > env > config > built-in default).
+///
+/// A config file that fails to load is fatal for every subcommand
+/// except `kata config`, which still has to work so the file can be
+/// located and fixed.
+fn parse_cli(config_path: Option<&Path>) -> Cli {
+    let unconfigured = Cli::try_parse();
+    if let Ok(
+        cli @ Cli {
+            command: Command::Config { .. },
+            ..
+        },
+    ) = unconfigured
+    {
+        return cli;
+    }
+    let loaded = config_path.map_or_else(|| Ok(ConfigFile::default()), ConfigFile::load);
+    match loaded {
+        Ok(cfg) => {
+            let matches = cfg.apply(Cli::command()).get_matches();
+            Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit())
+        }
+        Err(config_err) => {
+            if let Err(e) = unconfigured {
+                if !e.use_stderr() {
+                    e.exit(); // --help / --version
+                }
+            }
+            eprintln!("error: {config_err}");
+            std::process::exit(2);
+        }
+    }
+}
+
+/// Create a private file before handing it off to the editor. Never
+/// truncate or change the permissions of an existing config.
+fn ensure_config_file(path: &Path) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    match options.open(path) {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+fn run_config(
+    config_path: Option<&Path>,
+    action: &ConfigAction,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let path = config_path.ok_or("no absolute config directory: set XDG_CONFIG_HOME or HOME")?;
+    match action {
+        ConfigAction::Path => {
+            println!("{}", path.display());
+            Ok(())
+        }
+        ConfigAction::Edit => {
+            ensure_config_file(path)?;
+            let editor = ["VISUAL", "EDITOR"]
+                .iter()
+                .find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()))
+                .unwrap_or_else(|| "vi".to_string());
+            // Through `sh -c` so an $EDITOR with flags (`code --wait`)
+            // works as-is; the path is passed as `$1` so it needs no
+            // quoting of its own.
+            let status = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(format!("{editor} \"$@\""))
+                .arg("sh")
+                .arg(path)
+                .status()
+                .map_err(|e| format!("spawning editor ({editor}): {e}"))?;
+            if !status.success() {
+                return Err(format!("editor ({editor}) exited with {status}").into());
+            }
+            Ok(())
+        }
+    }
+}
+
 async fn serve(
     data: PathBuf,
     db_path: PathBuf,
     args: ServeArgs,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    args.validate_dependencies()?;
     let (explicit_workspaces, scan_bases) = {
         let parsed = args
             .workspaces
@@ -1151,7 +1303,7 @@ async fn serve(
             client_secret,
             redirect_uri,
             session_secret: session_secret.into_bytes(),
-            session_seconds: args.oidc_session_seconds,
+            session_seconds: args.oidc_session_seconds.unwrap_or(86400),
         })
     } else {
         if args.oidc_issuer.is_some()
@@ -1208,11 +1360,20 @@ async fn serve(
                 domain: domain.clone(),
                 cache_dir,
                 contact: args.tls_acme_contact.clone(),
-                staging: args.tls_acme_staging,
+                staging: args.tls_acme_staging.unwrap_or(false),
             })
         }
         (None, None, None) => None,
-        _ => unreachable!("clap's conflicts_with rejects pem+acme combinations"),
+        // clap's `conflicts_with` rejects this on the command line, but
+        // not when one side comes from the config file (clap ignores
+        // defaults when checking conflicts).
+        _ => {
+            return Err(
+                "--tls-cert/--tls-key and --tls-acme are mutually exclusive \
+                 (check [tls] in the config file too)"
+                    .into(),
+            );
+        }
     };
     if let Err(e) = validate_bind_safety(args.bind, &auth) {
         return Err(e.to_string().into());
@@ -1329,17 +1490,9 @@ async fn serve(
         .route("/", axum::routing::any(mcp_handler))
         .with_state(mcp_state);
     if !args.mcp_cors_origins.is_empty() {
-        let origins = args
-            .mcp_cors_origins
-            .iter()
-            .map(|o| {
-                axum::http::HeaderValue::from_str(o)
-                    .map_err(|e| format!("invalid --mcp-cors-origin {o:?}: {e}"))
-            })
-            .collect::<Result<Vec<_>, String>>()?;
         tracing::info!(origins = ?args.mcp_cors_origins, "enabling CORS on /mcp");
         let cors = tower_http::cors::CorsLayer::new()
-            .allow_origin(tower_http::cors::AllowOrigin::list(origins))
+            .allow_origin(tower_http::cors::AllowOrigin::list(args.mcp_cors_origins.clone()))
             .allow_methods([
                 axum::http::Method::GET,
                 axum::http::Method::POST,
@@ -1663,5 +1816,191 @@ mod tests {
             }),
         ];
         assert!(split_workspace_args(args).is_err());
+    }
+
+    fn parse_with_config(toml: &str, argv: &[&str]) -> Result<Cli, clap::Error> {
+        let cfg = ConfigFile::parse(toml, Path::new("config.toml")).unwrap();
+        let matches = cfg.apply(Cli::command()).try_get_matches_from(argv)?;
+        Cli::from_arg_matches(&matches)
+    }
+
+    fn serve_args(cli: Cli) -> ServeArgs {
+        match cli.command {
+            Command::Serve(args) => args,
+            other => panic!("expected serve, got {other:?}"),
+        }
+    }
+
+    const CONFIG: &str = r#"
+        data = "/var/lib/kata"
+        workspaces = ["main=/repos/main"]
+        project-roots = ["/srv/repos"]
+        author = "config@example.com"
+        bind = "127.0.0.1:9000"
+        [auth]
+        mode = "trust-forwarded-header"
+        [admin]
+        emails = ["ops@example.com"]
+        [tls]
+        acme = "kata.example.com"
+        acme-cache = "/var/lib/kata/acme"
+        acme-staging = true
+        [oidc]
+        issuer = "https://idp.example.com"
+        session-seconds = 60
+    "#;
+
+    #[test]
+    fn config_supplies_required_serve_args() {
+        let cli = parse_with_config(CONFIG, &["kata", "serve"]).unwrap();
+        assert_eq!(cli.data.as_deref(), Some(Path::new("/var/lib/kata")));
+        let args = serve_args(cli);
+        assert_eq!(args.workspaces, ["main=/repos/main", "*=/srv/repos"]);
+        assert_eq!(args.author, "config@example.com");
+        assert_eq!(args.bind, "127.0.0.1:9000".parse().unwrap());
+        assert_eq!(args.auth_mode, AuthMode::TrustForwardedHeader);
+        assert_eq!(args.admin_email, ["ops@example.com"]);
+        assert_eq!(args.tls_acme.as_deref(), Some("kata.example.com"));
+        assert_eq!(args.tls_acme_staging, Some(true));
+        assert_eq!(args.oidc_session_seconds, Some(60));
+        assert_eq!(args.validate_dependencies(), Ok(()));
+        // Untouched keys keep their built-in defaults.
+        assert_eq!(args.branch_poll_secs, 10);
+    }
+
+    #[test]
+    fn cli_flags_override_config() {
+        let cli = parse_with_config(
+            CONFIG,
+            &[
+                "kata",
+                "--data",
+                "/tmp/elsewhere",
+                "serve",
+                "--bind",
+                "127.0.0.1:1234",
+                "--author",
+                "cli@example.com",
+            ],
+        )
+        .unwrap();
+        assert_eq!(cli.data.as_deref(), Some(Path::new("/tmp/elsewhere")));
+        let args = serve_args(cli);
+        assert_eq!(args.bind, "127.0.0.1:1234".parse().unwrap());
+        assert_eq!(args.author, "cli@example.com");
+    }
+
+    #[test]
+    fn cli_list_replaces_config_list() {
+        let args = serve_args(
+            parse_with_config(CONFIG, &["kata", "serve", "--workspace", "/repos/other"]).unwrap(),
+        );
+        // Both `workspaces` and `project-roots` give way.
+        assert_eq!(args.workspaces, ["/repos/other"]);
+    }
+
+    #[test]
+    fn without_config_serve_still_requires_workspace_and_author() {
+        assert!(parse_with_config("", &["kata", "serve"]).is_err());
+    }
+
+    #[test]
+    fn config_does_not_touch_demo() {
+        let cli = parse_with_config(CONFIG, &["kata", "demo"]).unwrap();
+        let Command::Demo(args) = cli.command else {
+            panic!("expected demo");
+        };
+        assert_eq!(args.author, "alice@example.com");
+        assert_eq!(args.bind, "127.0.0.1:7878".parse().unwrap());
+    }
+
+    #[test]
+    fn invalid_serve_value_is_checked_only_if_used() {
+        let cfg = CONFIG.replace("127.0.0.1:9000", "localhost:9000");
+        let err = parse_with_config(&cfg, &["kata", "serve"]).unwrap_err();
+        assert!(err.to_string().contains("--bind"), "{err}");
+        let cli = parse_with_config(&cfg, &["kata", "serve", "--bind", "127.0.0.1:1234"]).unwrap();
+        assert_eq!(serve_args(cli).bind, "127.0.0.1:1234".parse().unwrap());
+        assert!(parse_with_config(&cfg, &["kata", "demo"]).is_ok());
+    }
+
+    #[test]
+    fn dependencies_can_be_supplied_by_another_source() {
+        let cfg = CONFIG.replace("acme-cache = \"/var/lib/kata/acme\"", "");
+        let args = serve_args(
+            parse_with_config(
+                &cfg,
+                &[
+                    "kata",
+                    "serve",
+                    "--tls-acme-cache",
+                    "/tmp/acme",
+                    "--oidc-client-id",
+                    "kata",
+                ],
+            )
+            .unwrap(),
+        );
+        assert_eq!(args.validate_dependencies(), Ok(()));
+        assert_eq!(args.tls_acme_cache.as_deref(), Some(Path::new("/tmp/acme")));
+        assert_eq!(args.oidc_client_id.as_deref(), Some("kata"));
+    }
+
+    #[test]
+    fn config_options_require_their_parent_settings() {
+        let no_acme = CONFIG
+            .replace("acme = \"kata.example.com\"", "")
+            .replace("acme-cache = \"/var/lib/kata/acme\"", "")
+            .replace("acme-staging = true", "acme-contact = \"mailto:ops@example.com\"");
+        let args = serve_args(parse_with_config(&no_acme, &["kata", "serve"]).unwrap());
+        assert_eq!(
+            args.validate_dependencies().unwrap_err(),
+            "--tls-acme-contact requires --tls-acme",
+        );
+
+        let no_issuer = CONFIG.replace("issuer = \"https://idp.example.com\"", "");
+        let args = serve_args(parse_with_config(&no_issuer, &["kata", "serve"]).unwrap());
+        assert_eq!(
+            args.validate_dependencies().unwrap_err(),
+            "--oidc-session-seconds requires --oidc-issuer",
+        );
+    }
+
+    #[test]
+    fn acme_staging_accepts_an_explicit_false_and_the_bare_flag() {
+        let args = serve_args(
+            parse_with_config(CONFIG, &["kata", "serve", "--tls-acme-staging=false"]).unwrap(),
+        );
+        assert_eq!(args.tls_acme_staging, Some(false));
+        let cfg = CONFIG.replace("acme-staging = true", "acme-staging = false");
+        let args = serve_args(
+            parse_with_config(&cfg, &["kata", "serve", "--tls-acme-staging"]).unwrap(),
+        );
+        assert_eq!(args.tls_acme_staging, Some(true));
+    }
+
+    #[test]
+    fn wildcard_cors_origin_is_rejected_from_cli_and_config() {
+        let cfg = format!("{CONFIG}\n[mcp]\ncors-origins = [\"*\"]");
+        for err in [
+            parse_with_config(&cfg, &["kata", "serve"]).unwrap_err(),
+            parse_with_config(CONFIG, &["kata", "serve", "--mcp-cors-origin", "*"]).unwrap_err(),
+        ] {
+            assert!(err.to_string().contains("wildcard origins are not supported"), "{err}");
+        }
+    }
+
+    #[test]
+    fn secrets_from_config_stay_out_of_help() {
+        let cfg = ConfigFile::parse(
+            "[oidc]\nclient-secret = \"hunter2\"",
+            Path::new("config.toml"),
+        )
+        .unwrap();
+        let mut cmd = cfg.apply(Cli::command());
+        cmd.build();
+        let serve = cmd.find_subcommand_mut("serve").unwrap();
+        let help = serve.render_long_help().to_string();
+        assert!(!help.contains("hunter2"), "{help}");
     }
 }

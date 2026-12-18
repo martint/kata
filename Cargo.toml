@@ -28,7 +28,7 @@ rustls-acme = { version = "0.15", features = ["axum"] }
 ipnet = "2.10"
 futures = "0.3"
 chrono = { version = "0.4", default-features = false, features = ["std", "clock", "serde"] }
-clap = { version = "4", features = ["derive", "env"] }
+clap = { version = "4", features = ["derive", "env", "string"] }
 hex = "0.4"
 http-body-util = "0.1"
 imara-diff = "0.2"
