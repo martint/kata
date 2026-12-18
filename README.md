@@ -66,6 +66,22 @@ Open `http://127.0.0.1:7878`, pick a bookmark, type a revset, and the
 review is ready to comment on. Repeat `--workspace` for multiple
 repos; every flag mirrors a `KATA_*` environment variable.
 
+To stop retyping flags, keep them in `~/.config/kata/config.toml`
+(`$XDG_CONFIG_HOME/kata/config.toml`; `kata config path` prints it,
+`kata config edit` opens it). Keys mirror the flags, and a bare
+`kata serve` then picks them up:
+
+```toml
+data = "~/.local/share/kata"
+author = "Jane Doe <jane@example.com>"
+workspaces = ["main=~/src/repo"]   # --workspace, any form
+project-roots = ["~/Projects"]     # each is --workspace '*=PATH'
+```
+
+A flag or `KATA_*` variable still wins over the file, and a list
+given on the command line replaces the file's list. See
+[`docs/deploying.md`](docs/deploying.md#config-file) for every key.
+
 The default bind is loopback-only and the default auth trusts
 client-supplied identity — fine for a single-user laptop, **wrong
 for anything shared**. For team deployments — TLS, OIDC, header-

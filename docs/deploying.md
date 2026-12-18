@@ -20,6 +20,78 @@ operations model you already have.
    covers TLS termination when you want a single-binary deployment.
    Pair with one of the auth modes above; TLS alone is not auth.
 
+## Config file
+
+Every `kata serve` flag can also live in a TOML file at
+`$XDG_CONFIG_HOME/kata/config.toml` (default
+`~/.config/kata/config.toml`). A relative `XDG_CONFIG_HOME` is ignored.
+`kata config path` prints the location; `kata config edit` opens it
+in `$VISUAL` / `$EDITOR` and creates new files with owner-only
+permissions on Unix. A missing file is fine.
+
+Precedence: **CLI flag > `KATA_*` env var > config file > built-in
+default**. A higher-precedence list (e.g. `--workspace`) replaces
+the file's list instead of appending to it. Invalid TOML, unknown
+keys, and wrong TOML types stop startup. Parse errors report the
+source location when available, without exposing config contents.
+
+Keys are the flag names in kebab-case. A flag's prefix becomes a
+section (`--tls-acme-cache` → `[tls] acme-cache`), and lists are
+plural (`--workspace` → `workspaces`). A leading `~` in a path
+expands to `$HOME`. All keys, with their flags:
+
+```toml
+data = "~/.local/share/kata"             # --data (every subcommand)
+workspaces = ["main=~/src/repo"]          # --workspace (path | name=path | *=path)
+project-roots = ["~/Projects"]            # --workspace '*=PATH', one per entry
+author = "jane@example.com"               # --author
+bind = "127.0.0.1:7878"                   # --bind
+web-dir = "~/src/kata/web/dist"           # --web-dir
+branch-poll-secs = 10                     # --branch-poll-secs
+workspace-scan-interval = 30              # --workspace-scan-interval
+
+[auth]
+mode = "trust-forwarded-header"           # --auth-mode
+trusted-header = "X-Forwarded-Email"      # --auth-trusted-header
+trust-upstream = ["10.0.0.5/32"]          # --auth-trust-upstream
+groups-header = "Remote-Groups"           # --auth-groups-header
+
+[admin]
+emails = ["ops@example.com"]              # --admin-email
+group = "kata-admins"                     # --admin-group
+
+[tls]
+# Choose one mode: PEM, ACME, or neither for TLS at a reverse proxy.
+# cert = "/etc/kata/cert.pem"             # --tls-cert
+# key = "/etc/kata/key.pem"               # --tls-key
+# acme = "kata.example.com"               # --tls-acme
+# acme-cache = "/var/lib/kata/acme"       # --tls-acme-cache
+# acme-contact = "mailto:ops@example.com" # --tls-acme-contact
+# acme-staging = false                    # --tls-acme-staging[=true|false]
+
+[oidc]
+# Only needed with [auth] mode = "oidc".
+# issuer = "https://idp.example.com"      # --oidc-issuer
+# client-id = "kata"                     # --oidc-client-id
+# client-secret = "…"                    # --oidc-client-secret
+# redirect-uri = "https://kata.example.com/auth/callback"  # --oidc-redirect-uri
+# session-secret = "…"                   # --oidc-session-secret
+# session-seconds = 86400                # --oidc-session-seconds
+
+[mcp]
+author = "claude@example.com"             # --mcp-author
+cors-origins = ["http://localhost:6274"]  # --mcp-cors-origin
+allowed-hosts = ["kata.example.com"]      # --mcp-allowed-host
+```
+
+`kata demo` uses only `data` from a structurally valid config file.
+Prefer environment variables for OIDC secrets. If you keep secrets
+in the file, make it readable only by the user running Kata
+(`chmod 600`). In the container image, `KATA_DATA`, `KATA_BIND` and
+whatever compose sets from `.env` are env vars, so they win over a
+mounted config file. `.env` is still the natural place to configure
+a container.
+
 ## Container images
 
 Every `vX.Y.Z` tag on `main` publishes a multi-arch (linux/amd64 +

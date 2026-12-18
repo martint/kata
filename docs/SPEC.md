@@ -1081,10 +1081,17 @@ Three forms compose freely in one invocation:
   like a jj repo (heuristic: contains a `.jj/`). The slug is
   derived from each subdir's name.
 
-Scan mode is the registration shape for "I want to grow my repo
-fleet without touching the server config." Drop a new repo into
-the scanned base directory and (after restart) it's served — no
-flag edits required.
+To save these settings, put the same values in a top-level
+`workspaces` array in `~/.config/kata/config.toml` (or
+`$XDG_CONFIG_HOME/kata/config.toml`). A top-level `project-roots`
+array adds one scan-mode entry per directory. A leading `~/` in
+either array expands to `$HOME`. Supplying `--workspace` or, in
+its absence, `KATA_WORKSPACE` replaces both arrays rather than
+adding to them.
+
+Scan mode lets an operator grow their repository fleet without
+editing the configuration. The server watches the scan roots so
+new repositories can be registered without restarting.
 
 Explicit entries take precedence over scanned ones with the same
 slug — useful for renaming or pinning the path of one specific

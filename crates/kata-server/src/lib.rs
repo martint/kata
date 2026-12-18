@@ -7,6 +7,7 @@
 
 pub mod auth;
 pub mod config;
+pub mod config_file;
 pub mod cookies;
 pub mod embedded;
 pub mod error;
