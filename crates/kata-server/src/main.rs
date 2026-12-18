@@ -243,7 +243,7 @@ struct ServeArgs {
 
     /// OIDC client secret. Read from env in production to keep it
     /// out of process listings.
-    #[arg(long, env = "KATA_OIDC_CLIENT_SECRET", requires = "oidc_issuer")]
+    #[arg(long, env = "KATA_OIDC_CLIENT_SECRET", hide_env_values = true, requires = "oidc_issuer")]
     oidc_client_secret: Option<String>,
 
     /// Absolute redirect URI for the callback route. Must match what
@@ -256,7 +256,7 @@ struct ServeArgs {
     /// Secret bytes (as a UTF-8 string) used to sign session
     /// cookies. Rotating this invalidates every outstanding
     /// session. Generate via e.g. `openssl rand -base64 32`.
-    #[arg(long, env = "KATA_OIDC_SESSION_SECRET", requires = "oidc_issuer")]
+    #[arg(long, env = "KATA_OIDC_SESSION_SECRET", hide_env_values = true, requires = "oidc_issuer")]
     oidc_session_secret: Option<String>,
 
     /// Session lifetime in seconds. The cookie's `Max-Age` matches
